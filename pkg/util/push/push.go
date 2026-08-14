@@ -115,11 +115,11 @@ func Handler(remoteWrite2Enabled bool, acceptUnknownRemoteWriteContentType bool,
 				req.Source = cortexpb.API
 			}
 
-			v1Req, err := convertV2RequestToV1(req, overrides.EnableTypeAndUnitLabels(userID), overrides.EnableStartTimestamp(userID))
-			if err != nil {
-				level.Error(logger).Log("err", err.Error())
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
+			// convertErr is a non-retriable bad request error. The series that converted
+			// successfully are still pushed, so the request is partially written.
+			v1Req, convertErr := convertV2RequestToV1(req, overrides.EnableTypeAndUnitLabels(userID), overrides.EnableStartTimestamp(userID))
+			if convertErr != nil {
+				level.Warn(logger).Log("msg", "remote write v2 request partially converted", "err", convertErr)
 			}
 
 			v1Req.SkipLabelNameValidation = false
@@ -127,7 +127,10 @@ func Handler(remoteWrite2Enabled bool, acceptUnknownRemoteWriteContentType bool,
 				v1Req.Source = cortexpb.API
 			}
 
-			if writeResp, err := push(ctx, &v1Req.WriteRequest); err != nil {
+			// The Distributor owns the pooled TimeSeries, so push must be called even when
+			// every series was skipped.
+			writeResp, err := push(ctx, &v1Req.WriteRequest)
+			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					err = httpgrpc.Errorf(util_api.StatusClientClosedRequest, "%s", err.Error())
 				}
@@ -148,11 +151,17 @@ func Handler(remoteWrite2Enabled bool, acceptUnknownRemoteWriteContentType bool,
 				} else if resp.GetCode() != http.StatusAccepted && resp.GetCode() != http.StatusTooManyRequests && resp.GetCode() != util_api.StatusClientClosedRequest {
 					level.Warn(logger).Log("msg", "push refused", "err", err)
 				}
+				// The push error takes precedence over convertErr: a 5xx must be retried.
 				http.Error(w, string(resp.Body), int(resp.Code))
-			} else {
-				setPRW2RespHeader(w, writeResp.Samples, writeResp.Histograms, writeResp.Exemplars)
-				w.WriteHeader(http.StatusNoContent)
+				return
 			}
+
+			setPRW2RespHeader(w, writeResp.Samples, writeResp.Histograms, writeResp.Exemplars)
+			if convertErr != nil {
+				http.Error(w, convertErr.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		}
 
 		// follow Prometheus https://github.com/prometheus/prometheus/blob/v3.3.1/storage/remote/write_handler.go#L121
@@ -214,35 +223,67 @@ func setPRW2RespHeader(w http.ResponseWriter, samples, histograms, exemplars int
 	w.Header().Set(rw20WrittenExemplarsHeader, strconv.FormatInt(exemplars, 10))
 }
 
-func convertV2RequestToV1(req *cortexpb.PreallocWriteRequestV2, enableTypeAndUnitLabels bool, enableStartTimestamp bool) (v1Req cortexpb.PreallocWriteRequest, err error) {
+// maxConversionErrs is the maximum number of per-series conversion errors reported back
+// to the client.
+const maxConversionErrs = 10
+
+// conversionErrs collects per-series conversion errors, keeping at most maxConversionErrs
+// of them while still reporting the total count.
+type conversionErrs struct {
+	errs  []error
+	count int
+}
+
+func (c *conversionErrs) add(err error) {
+	c.count++
+	if len(c.errs) < maxConversionErrs {
+		c.errs = append(c.errs, err)
+	}
+}
+
+// err joins the collected errors, summarizing the ones that were left out.
+func (c *conversionErrs) err() error {
+	if c.count == 0 {
+		return nil
+	}
+	if omitted := c.count - len(c.errs); omitted > 0 {
+		return errors.Join(append(c.errs, fmt.Errorf("%d more errors omitted", omitted))...)
+	}
+	return errors.Join(c.errs...)
+}
+
+// convertV2RequestToV1 converts a remote write v2 request into a v1 one.
+//
+// Malformed series are skipped and their errors are joined into the returned error,
+// which is always a non-retriable bad request error. Series that converted successfully
+// are still returned, so the request can be partially written, following the Prometheus
+// receiver behavior.
+func convertV2RequestToV1(req *cortexpb.PreallocWriteRequestV2, enableTypeAndUnitLabels bool, enableStartTimestamp bool) (cortexpb.PreallocWriteRequest, error) {
+	var v1Req cortexpb.PreallocWriteRequest
 	v1Timeseries := make([]cortexpb.PreallocTimeseries, 0, len(req.Timeseries))
 	var v1Metadata []*cortexpb.MetricMetadata
-
-	// Release any pulled TimeSeries back to the pool to prevent memory leaks in case of an error.
-	defer func() {
-		if err != nil {
-			for _, pts := range v1Timeseries {
-				if pts.TimeSeries != nil {
-					cortexpb.ReuseTimeseries(pts.TimeSeries)
-				}
-			}
-		}
-	}()
+	var badRequestErrs conversionErrs
 
 	b := labels.NewScratchBuilder(0)
 	symbols := req.Symbols
 	for _, v2Ts := range req.Timeseries {
 		lbs, err := v2Ts.ToLabels(&b, symbols)
 		if err != nil {
-			return v1Req, err
+			badRequestErrs.add(err)
+			continue
 		}
 
-		if len(v2Ts.Samples) == 0 && len(v2Ts.Histograms) == 0 {
-			return v1Req, fmt.Errorf("TimeSeries must contain at least one sample or histogram for series %v", lbs.String())
+		// The remote write 2.0 spec requires a TimeSeries to hold at least one sample or
+		// histogram, but the Prometheus sender emits exemplar only TimeSeries, see
+		// https://github.com/prometheus/prometheus/issues/17857.
+		if len(v2Ts.Samples) == 0 && len(v2Ts.Histograms) == 0 && len(v2Ts.Exemplars) == 0 {
+			badRequestErrs.add(fmt.Errorf("TimeSeries must contain at least one sample, histogram or exemplar for series %v", lbs.String()))
+			continue
 		}
 
 		if int(v2Ts.Metadata.UnitRef) >= len(symbols) {
-			return v1Req, fmt.Errorf("invalid UnitRef %d: exceeds symbols length %d", v2Ts.Metadata.UnitRef, len(symbols))
+			badRequestErrs.add(fmt.Errorf("invalid UnitRef %d: exceeds symbols length %d", v2Ts.Metadata.UnitRef, len(symbols)))
+			continue
 		}
 
 		unit := symbols[v2Ts.Metadata.UnitRef]
@@ -281,7 +322,8 @@ func convertV2RequestToV1(req *cortexpb.PreallocWriteRequestV2, enableTypeAndUni
 		if err != nil {
 			// Current ts is not appended to the v1Timeseries, so we should call reuse here.
 			cortexpb.ReuseTimeseries(ts)
-			return v1Req, err
+			badRequestErrs.add(err)
+			continue
 		}
 
 		ts.Histograms = ts.Histograms[:0]
@@ -302,16 +344,17 @@ func convertV2RequestToV1(req *cortexpb.PreallocWriteRequestV2, enableTypeAndUni
 		})
 
 		if shouldConvertV2Metadata(v2Ts.Metadata) {
-			var metricName string
-			metricName, err = extract.MetricNameFromLabels(lbs)
+			// The series has already been appended above, so only its metadata is dropped here.
+			metricName, err := extract.MetricNameFromLabels(lbs)
 			if err != nil {
-				return v1Req, err
+				badRequestErrs.add(err)
+				continue
 			}
 
-			var metadata *cortexpb.MetricMetadata
-			metadata, err = convertV2ToV1Metadata(metricName, symbols, v2Ts.Metadata)
+			metadata, err := convertV2ToV1Metadata(metricName, symbols, v2Ts.Metadata)
 			if err != nil {
-				return v1Req, err
+				badRequestErrs.add(err)
+				continue
 			}
 			v1Metadata = append(v1Metadata, metadata)
 		}
@@ -320,7 +363,7 @@ func convertV2RequestToV1(req *cortexpb.PreallocWriteRequestV2, enableTypeAndUni
 	v1Req.Timeseries = v1Timeseries
 	v1Req.Metadata = v1Metadata
 
-	return v1Req, nil
+	return v1Req, badRequestErrs.err()
 }
 
 func shouldConvertV2Metadata(metadata cortexpb.MetadataV2) bool {

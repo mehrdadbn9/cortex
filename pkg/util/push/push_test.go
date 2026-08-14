@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -555,6 +557,14 @@ func Test_convertV2RequestToV1(t *testing.T) {
 				Exemplars:  []cortexpb.ExemplarV2{{LabelsRefs: []uint32{11, 12}, Value: 1, Timestamp: 1}},
 			},
 		},
+		{
+			// The Prometheus sender emits exemplar only TimeSeries, see
+			// https://github.com/prometheus/prometheus/issues/17857
+			TimeSeriesV2: &cortexpb.TimeSeriesV2{
+				LabelsRefs: []uint32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+				Exemplars:  []cortexpb.ExemplarV2{{LabelsRefs: []uint32{11, 12}, Value: 1, Timestamp: 1}},
+			},
+		},
 	}
 
 	v2Req.Symbols = symbols
@@ -562,7 +572,7 @@ func Test_convertV2RequestToV1(t *testing.T) {
 	v1Req, err := convertV2RequestToV1(&v2Req, false, false)
 	assert.NoError(t, err)
 	expectedSamples := 3
-	expectedExemplars := 2
+	expectedExemplars := 3
 	expectedHistograms := 2
 	countSamples := 0
 	countExemplars := 0
@@ -577,7 +587,7 @@ func Test_convertV2RequestToV1(t *testing.T) {
 	assert.Equal(t, expectedSamples, countSamples)
 	assert.Equal(t, expectedExemplars, countExemplars)
 	assert.Equal(t, expectedHistograms, countHistograms)
-	assert.Equal(t, 4, len(v1Req.Timeseries))
+	assert.Equal(t, 5, len(v1Req.Timeseries))
 	assert.Equal(t, 1, len(v1Req.Metadata))
 }
 
@@ -753,9 +763,8 @@ func TestHandler_remoteWrite(t *testing.T) {
 			},
 		},
 		{
-			name: "remote write v2 with empty samples and histograms should return 400",
+			name: "remote write v2 with an exemplar only series is accepted",
 			createBody: func() ([]byte, bool) {
-				// Create a request with a TimeSeries that has no samples and no histograms
 				reqProto := writev2.Request{
 					Symbols: []string{"", "__name__", "foo"},
 					Timeseries: []writev2.TimeSeries{
@@ -775,8 +784,13 @@ func TestHandler_remoteWrite(t *testing.T) {
 				require.NoError(t, err)
 				return reqBytes, true
 			},
-			expectedStatus: http.StatusBadRequest,
-			expectedBody:   "TimeSeries must contain at least one sample or histogram for series {__name__=\"foo\"}",
+			expectedStatus: http.StatusNoContent,
+			verifyResponse: func(resp *httptest.ResponseRecorder) {
+				respHeader := resp.Header()
+				assert.Equal(t, "1", respHeader[rw20WrittenSamplesHeader][0])
+				assert.Equal(t, "1", respHeader[rw20WrittenHistogramsHeader][0])
+				assert.Equal(t, "1", respHeader[rw20WrittenExemplarsHeader][0])
+			},
 		},
 		{
 			name: "remote write v1 with oversized histogram returns 400",
@@ -1549,4 +1563,165 @@ func TestHandler_remoteWriteV2_UnauthorizedWithoutTenantID(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, resp.Code)
 	assert.Contains(t, resp.Body.String(), user.ErrNoOrgID.Error())
 	assert.False(t, pushCalled, "push function must not be called when tenant ID is missing")
+}
+
+func Test_convertV2RequestToV1_ExemplarOnlySeries(t *testing.T) {
+	var v2Req cortexpb.PreallocWriteRequestV2
+	v2Req.Symbols = []string{"", "__name__", "test_metric", "trace_id", "abc123"}
+	v2Req.Timeseries = []cortexpb.PreallocTimeseriesV2{
+		{
+			TimeSeriesV2: &cortexpb.TimeSeriesV2{
+				LabelsRefs: []uint32{1, 2},
+				Exemplars:  []cortexpb.ExemplarV2{{LabelsRefs: []uint32{3, 4}, Value: 1.5, Timestamp: 20}},
+			},
+		},
+	}
+
+	v1Req, err := convertV2RequestToV1(&v2Req, false, false)
+	require.NoError(t, err)
+	require.Len(t, v1Req.Timeseries, 1)
+
+	ts := v1Req.Timeseries[0]
+	assert.Empty(t, ts.Samples)
+	assert.Empty(t, ts.Histograms)
+	assert.Equal(t, []cortexpb.LabelAdapter{{Name: "__name__", Value: "test_metric"}}, ts.Labels)
+	require.Len(t, ts.Exemplars, 1)
+	assert.Equal(t, []cortexpb.LabelAdapter{{Name: "trace_id", Value: "abc123"}}, ts.Exemplars[0].Labels)
+	assert.Equal(t, 1.5, ts.Exemplars[0].Value)
+	assert.Equal(t, int64(20), ts.Exemplars[0].TimestampMs)
+}
+
+func TestHandler_remoteWriteV2_PartialWrite(t *testing.T) {
+	var limits validation.Limits
+	flagext.DefaultValues(&limits)
+	overrides := validation.NewOverrides(limits, nil)
+
+	// Symbol 5 is out of range for a symbols table of length 5.
+	const invalidRef = 5
+
+	tests := []struct {
+		name string
+		// pushedSeries lists the metric names expected to reach the Distributor, in order.
+		pushedSeries  []string
+		timeseries    []writev2.TimeSeries
+		expectedErrs  []string
+		expectedStats []string
+	}{
+		{
+			name: "a series holding no data at all is skipped, the rest of the batch is pushed",
+			timeseries: []writev2.TimeSeries{
+				{LabelsRefs: []uint32{1, 2}},
+				{LabelsRefs: []uint32{1, 3}, Samples: []writev2.Sample{{Value: 1, Timestamp: 10}}},
+			},
+			pushedSeries: []string{"bar"},
+			expectedErrs: []string{`TimeSeries must contain at least one sample, histogram or exemplar for series {__name__="foo"}`},
+		},
+		{
+			name: "multiple invalid series produce a joined error",
+			timeseries: []writev2.TimeSeries{
+				{LabelsRefs: []uint32{1, 2}},
+				{LabelsRefs: []uint32{1, 3}, Samples: []writev2.Sample{{Value: 1, Timestamp: 10}}},
+				{LabelsRefs: []uint32{1, 4}},
+			},
+			pushedSeries: []string{"bar"},
+			expectedErrs: []string{
+				`TimeSeries must contain at least one sample, histogram or exemplar for series {__name__="foo"}`,
+				`TimeSeries must contain at least one sample, histogram or exemplar for series {__name__="baz"}`,
+			},
+		},
+		{
+			name: "every series is invalid, push is still called with an empty request",
+			timeseries: []writev2.TimeSeries{
+				{LabelsRefs: []uint32{1, 2}},
+			},
+			pushedSeries: nil,
+			expectedErrs: []string{`TimeSeries must contain at least one sample, histogram or exemplar for series {__name__="foo"}`},
+		},
+		{
+			name: "a series with an out of range label ref is skipped",
+			timeseries: []writev2.TimeSeries{
+				{LabelsRefs: []uint32{1, invalidRef}, Samples: []writev2.Sample{{Value: 1, Timestamp: 10}}},
+				{LabelsRefs: []uint32{1, 3}, Samples: []writev2.Sample{{Value: 1, Timestamp: 10}}},
+			},
+			pushedSeries: []string{"bar"},
+			expectedErrs: []string{"outside of symbols table"},
+		},
+		{
+			name: "a series with an out of range exemplar label ref is skipped",
+			timeseries: []writev2.TimeSeries{
+				{
+					LabelsRefs: []uint32{1, 2},
+					Samples:    []writev2.Sample{{Value: 1, Timestamp: 10}},
+					Exemplars:  []writev2.Exemplar{{LabelsRefs: []uint32{1, invalidRef}, Value: 1, Timestamp: 10}},
+				},
+				{LabelsRefs: []uint32{1, 3}, Samples: []writev2.Sample{{Value: 1, Timestamp: 10}}},
+			},
+			pushedSeries: []string{"bar"},
+			expectedErrs: []string{"outside of symbols table"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var pushed []string
+			pushCalled := false
+			pushFunc := func(ctx context.Context, req *cortexpb.WriteRequest) (*cortexpb.WriteResponse, error) {
+				pushCalled = true
+				for _, ts := range req.Timeseries {
+					pushed = append(pushed, ts.Labels[0].Value)
+				}
+				return &cortexpb.WriteResponse{Samples: int64(len(req.Timeseries))}, nil
+			}
+
+			reqProto := writev2.Request{
+				Symbols:    []string{"", "__name__", "foo", "bar", "baz"},
+				Timeseries: test.timeseries,
+			}
+			reqBytes, err := reqProto.Marshal()
+			require.NoError(t, err)
+
+			handler := Handler(true, false, 100000, overrides, nil, pushFunc, nil)
+			httpReq := createRequest(t, reqBytes, true).WithContext(user.InjectOrgID(context.Background(), "user-1"))
+
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, httpReq)
+
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			for _, expectedErr := range test.expectedErrs {
+				assert.Contains(t, resp.Body.String(), expectedErr)
+			}
+
+			// The valid part of the request must still be written.
+			assert.True(t, pushCalled, "push function must always be called")
+			assert.Equal(t, test.pushedSeries, pushed)
+
+			// The written stats headers must be set even when responding with a 400.
+			respHeader := resp.Header()
+			assert.Equal(t, strconv.Itoa(len(test.pushedSeries)), respHeader.Get(rw20WrittenSamplesHeader))
+			assert.Equal(t, "0", respHeader.Get(rw20WrittenHistogramsHeader))
+			assert.Equal(t, "0", respHeader.Get(rw20WrittenExemplarsHeader))
+		})
+	}
+}
+
+func Test_convertV2RequestToV1_BoundsReportedErrors(t *testing.T) {
+	const badSeries = maxConversionErrs + 5
+
+	var v2Req cortexpb.PreallocWriteRequestV2
+	v2Req.Symbols = []string{"", "__name__", "test_metric"}
+	for range badSeries {
+		// A series holding no data at all.
+		v2Req.Timeseries = append(v2Req.Timeseries, cortexpb.PreallocTimeseriesV2{
+			TimeSeriesV2: &cortexpb.TimeSeriesV2{LabelsRefs: []uint32{1, 2}},
+		})
+	}
+
+	v1Req, err := convertV2RequestToV1(&v2Req, false, false)
+	require.Error(t, err)
+	assert.Empty(t, v1Req.Timeseries)
+
+	// Only maxConversionErrs errors are reported, the rest are summarized.
+	lines := strings.Split(err.Error(), "\n")
+	assert.Len(t, lines, maxConversionErrs+1)
+	assert.Equal(t, fmt.Sprintf("%d more errors omitted", badSeries-maxConversionErrs), lines[len(lines)-1])
 }
